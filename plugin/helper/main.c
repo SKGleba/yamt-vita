@@ -8,6 +8,12 @@
 #include "logging.h"
 #include <taihen.h>
 
+// prototypes (required by newer GCC/VitaSDK)
+int ksceSdifReadSectorSd(void *ctx, int sector, void *base, int nSectors);
+int ksceSdifWriteSectorSd(void *ctx, int sector, const void *base, int nSectors);
+int module_get_export_func(SceUID pid, const char *modname, uint32_t libnid, uint32_t funcnid, uintptr_t *func);
+int module_get_offset(SceUID pid, SceUID modid, int segidx, size_t offset, uintptr_t *addr);
+
 static int umaid = 0;
 static uint8_t mids[16];
 static char flags[4];
@@ -20,7 +26,7 @@ int yamtUserCmdHandler(int cmd, void *cmdbuf) {
 		return opret;
 	usercmd buf;
 	ENTER_SYSCALL(state);
-	ksceKernelMemcpyUserToKernel(&buf, (uintptr_t)cmdbuf, 0x210);
+	ksceKernelMemcpyUserToKernel(&buf, (const void *)cmdbuf, 0x210);
 	EXIT_SYSCALL(state);
 	if (buf.magic == 0xCAFEBABE) {
 		switch (cmd) {
@@ -31,7 +37,7 @@ int yamtUserCmdHandler(int cmd, void *cmdbuf) {
 				opret = ksceSdifWriteSectorSd(ksceSdifGetSdContextPartValidateSd(1), buf.arg0, &buf.data, 1);
 				break;
 			case 2: // remount everything
-				cmids = (buf.arg0) ? &buf.data : &mids;
+				cmids = (buf.arg0) ? (uint8_t *)&buf.data : mids;
 				for (int i = 0; i < 16; ++i) {
 					if (cmids[i] > 0) {
 						ksceIoUmount(cmids[i] * 0x100, 0, 0, 0);
@@ -46,7 +52,7 @@ int yamtUserCmdHandler(int cmd, void *cmdbuf) {
 		}
 	}
 	ENTER_SYSCALL(state);
-	ksceKernelMemcpyKernelToUser((uintptr_t)cmdbuf, &buf, 0x210);
+	ksceKernelMemcpyKernelToUser((void *)cmdbuf, &buf, 0x210);
 	EXIT_SYSCALL(state);
 	return opret;
 }
@@ -97,6 +103,78 @@ static int yusb_sysevent_handler(int resume, int eventid, void *args, void *opt)
 	return 0;
 }
 
+/*
+	sd2vita wakeup fix ("To use this memory card, restart the system" after sleep)
+	On resume SceSdstor re-reads the gamecard-slot MediaID, which plain SD cards do not have,
+	so the system thinks a different memory card was inserted.
+	Spoof a constant MediaID for the GC slot (from gamecard-microsd by xyz / StorageMgr).
+*/
+static tai_hook_ref_t gcd_get_partition_ref, gcd_write_ref, gcd_mediaid_ref;
+static SceUID gcd_hooks[3] = {-1, -1, -1};
+static int gcd_magic = 0x7FFFFFFF;
+static void *sdstor_mediaid = NULL;
+
+static void *gcd_get_partition_patched(const char *name, size_t len) {
+	void *ret = TAI_CONTINUE(void *, gcd_get_partition_ref, name, len);
+	if (!ret && len == 18 && !strcmp(name, "gcd-lp-act-mediaid"))
+		return &gcd_magic;
+	return ret;
+}
+
+static int gcd_write_patched(uint8_t *dev, void *buf, int sector, int size) {
+	if (dev[36] == 1 && sector == gcd_magic)
+		return 0;
+	return TAI_CONTINUE(int, gcd_write_ref, dev, buf, sector, size);
+}
+
+static int gcd_mediaid_patched(uint8_t *dev) {
+	int ret = TAI_CONTINUE(int, gcd_mediaid_ref, dev);
+	if (dev[36] == 1) {
+		memset(dev + 20, 0xFF, 16);
+		memset(sdstor_mediaid, 0xFF, 16);
+		return gcd_magic;
+	}
+	return ret;
+}
+
+static int gcd_wakeup_fix(void) {
+	tai_module_info_t info;
+	info.size = sizeof(info);
+	if (taiGetModuleInfoForKernel(KERNEL_PID, "SceSdstor", &info) < 0)
+		return -1;
+	if (module_get_offset(KERNEL_PID, info.modid, 1, 0x1720, (uintptr_t *)&sdstor_mediaid) < 0 || sdstor_mediaid == NULL)
+		return -2;
+	gcd_hooks[0] = taiHookFunctionOffsetForKernel(KERNEL_PID, &gcd_get_partition_ref, info.modid, 0, 0x142C, 1, gcd_get_partition_patched);
+	gcd_hooks[1] = taiHookFunctionOffsetForKernel(KERNEL_PID, &gcd_write_ref, info.modid, 0, 0x2C58, 1, gcd_write_patched);
+	gcd_hooks[2] = taiHookFunctionOffsetForKernel(KERNEL_PID, &gcd_mediaid_ref, info.modid, 0, 0x3D54, 1, gcd_mediaid_patched);
+	LOG("gcd hooks: 0x%X 0x%X 0x%X\n", gcd_hooks[0], gcd_hooks[1], gcd_hooks[2]);
+	if (gcd_hooks[0] < 0 || gcd_hooks[1] < 0 || gcd_hooks[2] < 0)
+		return -3;
+	
+	// re-insert the card so the spoofed MediaID is used from now on (same as at wakeup)
+	int (* sdstor_card_insert)(int unk, void *ctx) = NULL;
+	int (* sdstor_card_remove)(int unk, void *ctx) = NULL;
+	void *ctx = NULL;
+	module_get_offset(KERNEL_PID, info.modid, 0, 0x3BD5, (uintptr_t *)&sdstor_card_insert);
+	module_get_offset(KERNEL_PID, info.modid, 0, 0x3BC9, (uintptr_t *)&sdstor_card_remove);
+	module_get_offset(KERNEL_PID, info.modid, 1, 0x1B20 + 40 * 1, (uintptr_t *)&ctx);
+	if (sdstor_card_insert == NULL || sdstor_card_remove == NULL || ctx == NULL)
+		return -4;
+	sdstor_card_remove(0, ctx);
+	ksceKernelDelayThread(200 * 1000);
+	sdstor_card_insert(0, ctx);
+	ksceKernelDelayThread(200 * 1000);
+	return 0;
+}
+
+static int uses_gc_slot(int (* yamtGetCDevID)(int master, int slave)) {
+	for (int slave = 0; slave <= 16; slave++) {
+		if (yamtGetCDevID(1, slave) || yamtGetCDevID(2, slave)) // ext / gcd
+			return 1;
+	}
+	return 0;
+}
+
 void _start() __attribute__ ((weak, alias ("module_start")));
 int module_start(SceSize argc, const void *args)
 {
@@ -117,7 +195,7 @@ int module_start(SceSize argc, const void *args)
 	module_get_export_func(KERNEL_PID, "yamtKernel", 0x664c9471, 0x23d52276, (uintptr_t *)&yamtGetValidMids);
 	module_get_export_func(KERNEL_PID, "yamtKernel", 0x664c9471, 0x9944d619, (uintptr_t *)&yamtGetCDevID);
 	if (yamtGPIO == NULL || yamtGetCDevID == NULL || yamtGetValidMids == NULL) {
-		LOG("could NOT get yamt exports (??)\n");
+		LOG("could NOT get yamt exports (?)\n");
 		return SCE_KERNEL_START_SUCCESS;
 	}
 	
@@ -183,6 +261,22 @@ mounted:
 	// mount if yamt didnt make it
 	yamtGPIO(1, 1, 0);
 	yamtGetValidMids(&mids);
+	
+	// sd2vita wakeup fix, card is re-inserted so remount everything
+	if (uses_gc_slot(yamtGetCDevID)) {
+		int gcret = gcd_wakeup_fix();
+		LOG("gcd wakeup fix: %d\n", gcret);
+		if (gcret == 0) {
+			for (int i = 0; i < 16; ++i) {
+				if (mids[i] > 0) {
+					ksceIoUmount(mids[i] * 0x100, 0, 0, 0);
+					ksceIoUmount(mids[i] * 0x100, 1, 0, 0);
+					LOG("remounting 0x%X = 0x%X\n", mids[i] * 0x100, ksceIoMount(mids[i] * 0x100, NULL, 0, 0, 0, 0));
+				}
+			}
+		}
+	}
+	
 	if (!flags[3]) {
 		for (int i = 0; i < 16; ++i) {
 			if (mids[i] > 0)
