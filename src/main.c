@@ -14,6 +14,8 @@
 
 #include "graphics.h"
 
+int vshPowerRequestColdReset(void); // SceVshBridge, not declared in newer VitaSDK headers
+
 #define printf psvDebugScreenPrintf
 
 static unsigned buttons[] = {
@@ -149,7 +151,7 @@ void copyYamtFull(void) {
 			printf("failed...\n ");
 			sceKernelDelayThread(4 * 1000 * 1000);
 			sceKernelExitProcess(0);
-			return -1;
+			return;
 		}
 		printf("ok!\nadding tai config lines... ");
 		installYamtC();

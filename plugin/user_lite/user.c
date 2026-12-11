@@ -8,6 +8,7 @@
 #include <taihen.h>
 #include <string.h>
 #include "../kernel_lite/defs.h"
+int module_get_offset(SceUID modid, int segidx, uint32_t offset, void *stub_out);
 #include "../user/FatFormatProxy.h"
 
 #define CONFIG_PATH "ur0:tai/yamt.cfg"

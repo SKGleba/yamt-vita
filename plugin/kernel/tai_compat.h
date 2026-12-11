@@ -4,6 +4,14 @@
 #include <psp2kern/kernel/modulemgr.h>
 #include <vitasdkkern.h>
 
+// prototypes (required by newer GCC/VitaSDK)
+int tai_init(void);
+int module_get_offset(SceUID pid, SceUID modid, int segidx, size_t offset, uintptr_t *addr);
+int ksceSdifGetSdContextGlobal(int sd_ctx_index); // returns ctx ptr, used as int
+#ifndef ksceKernelGetSysbase
+#define ksceKernelGetSysbase() ((int)ksceSysrootGetSysroot()) // renamed in newer VitaSDK (same NID 0x3E455842)
+#endif
+
 #define DACR_OFF(stmt)                 \
 do {                                   \
     unsigned prev_dacr;                \

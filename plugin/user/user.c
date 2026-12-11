@@ -7,6 +7,8 @@
 #include <psp2/power.h>
 #include <taihen.h>
 #include <string.h>
+int module_get_offset(SceUID modid, int segidx, uint32_t offset, void *stub_out);
+int yamtUserCmdHandler(int cmd, void *cmdbuf);
 #include "FatFormatProxy.h"
 
 #define CONFIG_PATH "ur0:tai/yamt.cfg"
@@ -234,7 +236,7 @@ void applyKernelCmd(int kcmd) {
 	usercmd ucmd;
 	sceClibMemset(&ucmd, 0, 0x200);
 	ucmd.magic = 0xCAFEBABE;
-	uint8_t *cmids = &ucmd.data;
+	uint8_t *cmids = (uint8_t *)&ucmd.data;
 	switch (kcmd) {
 		case 1: // wipe first blocks
 			for (int i = 0; i < 24; ++i) {
